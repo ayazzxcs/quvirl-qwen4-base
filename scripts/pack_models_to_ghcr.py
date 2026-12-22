@@ -21,6 +21,7 @@ How it works:
 """
 import argparse
 import base64
+import concurrent.futures
 import copy
 import datetime
 import gzip
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -70,7 +72,13 @@ class GHCRClient:
         self.repository = repository.lower().strip("/")
         self.username = username
         self.password = password
+        self._token_lock = threading.Lock()
         self.token = self._fetch_token()
+
+    def _refresh_token(self) -> str:
+        with self._token_lock:
+            self.token = self._fetch_token()
+            return self.token
 
     def _fetch_token(self) -> str:
         url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{self.repository}:pull,push"
@@ -94,7 +102,7 @@ class GHCRClient:
             except urllib.error.HTTPError as e:
                 if e.code == 401 and i < attempts:
                     print(f"  [GHCR] 401 on {label}, refreshing bearer token...", flush=True)
-                    self.token = self._fetch_token()
+                    self._refresh_token()
                     continue
                 body = ""
                 try:
@@ -165,7 +173,7 @@ class GHCRClient:
             if e.code == 404:
                 return False
             if e.code == 401:
-                self.token = self._fetch_token()
+                self._refresh_token()
                 return self.blob_exists(digest)
             return False
 
@@ -238,7 +246,7 @@ class GHCRClient:
                                 resp = conn.getresponse()
                                 body = resp.read()
                                 if resp.status == 401 and c_try < 4:
-                                    self.token = self._fetch_token()
+                                    self._refresh_token()
                                     continue
                                 if resp.status not in (200, 202, 204):
                                     raise RuntimeError(f"PATCH HTTP {resp.status} at {offset}-{end_byte}: {body.decode('utf-8','replace')[:300]}")
@@ -527,47 +535,75 @@ def main():
     print(f"[Packer] Base has {len(new_manifest['layers'])} layers (mediaType={base_media_type}).", flush=True)
 
     work_dir = Path(tempfile.mkdtemp(prefix="oci_model_pack_"))
+    workers = max(1, min(6, int(os.getenv("PACK_WORKERS", "4"))))
     try:
+        tasks = []
         for spec in MODELS_SPEC:
             repo_id = spec["repo_id"]
             dest_dir = spec["dest_dir"]
             files = list_hf_files(repo_id, spec["skip_files"], hf_token)
             batches = batch_files(files, MAX_LAYER_RAW_BYTES)
             total_gb = sum(sz for _, sz in files) / (1024**3)
-            print(f"\n=== Packing {repo_id} -> /models/{dest_dir} ({len(files)} files, {total_gb:.2f} GiB, {len(batches)} layers) ===", flush=True)
-
+            print(f"\n=== Queued {repo_id} -> /models/{dest_dir} ({len(files)} files, {total_gb:.2f} GiB, {len(batches)} layers) ===", flush=True)
             for b_idx, batch in enumerate(batches, 1):
-                b_gb = sum(sz for _, sz in batch) / (1024**3)
-                print(f"\n[Layer {b_idx}/{len(batches)}] {repo_id} ({len(batch)} files, {b_gb:.2f} GiB raw)", flush=True)
-                staging = work_dir / f"stage_{dest_dir}_{b_idx}"
-                out_tgz = work_dir / f"layer_{dest_dir}_{b_idx}.tar.gz"
+                tasks.append((len(tasks), repo_id, dest_dir, b_idx, len(batches), batch))
+
+        print(f"\n[Packer] Running {len(tasks)} layer jobs across {workers} concurrent workers...", flush=True)
+        results = [None] * len(tasks)
+        done_count = 0
+        done_lock = threading.Lock()
+
+        def _run_layer(task):
+            nonlocal done_count
+            global_idx, repo_id, dest_dir, b_idx, b_total, batch = task
+            tag = f"[{dest_dir} {b_idx}/{b_total}]"
+            b_gb = sum(sz for _, sz in batch) / (1024**3)
+            print(f"\n{tag} Starting ({len(batch)} files, {b_gb:.2f} GiB raw)", flush=True)
+            staging = work_dir / f"stage_{global_idx:03d}"
+            out_tgz = work_dir / f"layer_{global_idx:03d}.tar.gz"
+            shutil.rmtree(staging, ignore_errors=True)
+            out_tgz.unlink(missing_ok=True)
+            try:
+                rel_names = []
+                for rname, _ in batch:
+                    download_hf_file(repo_id, rname, staging / rname, hf_token)
+                    rel_names.append(rname)
+
+                print(f"{tag} Packing tar.gz (pigz={'yes' if shutil.which('pigz') else 'no'})...", flush=True)
+                diff_id, comp_digest, comp_size = build_tar_gz_layer(staging, out_tgz, dest_dir, rel_names)
                 shutil.rmtree(staging, ignore_errors=True)
-                out_tgz.unlink(missing_ok=True)
-                try:
-                    rel_names = []
-                    for rname, _ in batch:
-                        download_hf_file(repo_id, rname, staging / rname, hf_token)
-                        rel_names.append(rname)
 
-                    print(f"  Packing tar.gz layer (pigz={'yes' if shutil.which('pigz') else 'no'})...", flush=True)
-                    diff_id, comp_digest, comp_size = build_tar_gz_layer(staging, out_tgz, dest_dir, rel_names)
-                    # Free downloaded raw shards immediately before upload if disk is tight
-                    shutil.rmtree(staging, ignore_errors=True)
-
-                    client.upload_blob_file(out_tgz, comp_digest, comp_size)
-                    new_manifest["layers"].append({
+                client.upload_blob_file(out_tgz, comp_digest, comp_size)
+                with done_lock:
+                    done_count += 1
+                    print(f"{tag} DONE ({done_count}/{len(tasks)} layers complete, {comp_size/(1024**3):.2f} GiB)", flush=True)
+                return (
+                    global_idx,
+                    {
                         "mediaType": layer_media_type,
                         "size": comp_size,
                         "digest": comp_digest,
-                    })
-                    new_cfg["rootfs"]["diff_ids"].append(diff_id)
-                    new_cfg["history"].append({
+                    },
+                    diff_id,
+                    {
                         "created": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
-                        "created_by": f"oci-pack {repo_id} batch {b_idx}/{len(batches)} -> /models/{dest_dir}",
-                    })
-                finally:
-                    shutil.rmtree(staging, ignore_errors=True)
-                    out_tgz.unlink(missing_ok=True)
+                        "created_by": f"oci-pack {repo_id} batch {b_idx}/{b_total} -> /models/{dest_dir}",
+                    },
+                )
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+                out_tgz.unlink(missing_ok=True)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_run_layer, t) for t in tasks]
+            for fut in concurrent.futures.as_completed(futs):
+                g_idx, l_desc, diff_id, hist = fut.result()
+                results[g_idx] = (l_desc, diff_id, hist)
+
+        for l_desc, diff_id, hist in results:
+            new_manifest["layers"].append(l_desc)
+            new_cfg["rootfs"]["diff_ids"].append(diff_id)
+            new_cfg["history"].append(hist)
 
         # Upload updated image config
         cfg_bytes = json.dumps(new_cfg, separators=(",", ":")).encode("utf-8")

@@ -65,7 +65,7 @@ jobs:
     needs: [build-runtime]
     if: ${{ always() && (needs.build-runtime.result == 'success' || needs.build-runtime.result == 'skipped') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -81,6 +81,7 @@ jobs:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          PACK_WORKERS: "4"
         run: |
           python3 scripts/pack_models_to_ghcr.py \
             --repository "${{ github.repository_owner }}/${{ env.PACKAGE_NAME }}" \
