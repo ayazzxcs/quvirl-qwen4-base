@@ -43,10 +43,11 @@ from typing import Dict, List, Optional, Tuple
 
 
 MODELS_SPEC = [
+    # Pack smallest models first so POST -> PATCH -> PUT commit is validated in seconds!
     {
-        "repo_id": "Qwen/Qwen4-35B-A3B-FP8",
-        "dest_dir": "Qwen4-35B-A3B-FP8",
-        "skip_files": set(),
+        "repo_id": "facebook/wav2vec2-base-960h",
+        "dest_dir": "wav2vec2-base-960h",
+        "skip_files": {"pytorch_model.bin", "tf_model.h5"},
     },
     {
         "repo_id": "openai/whisper-large-v3-turbo",
@@ -54,9 +55,9 @@ MODELS_SPEC = [
         "skip_files": set(),
     },
     {
-        "repo_id": "facebook/wav2vec2-base-960h",
-        "dest_dir": "wav2vec2-base-960h",
-        "skip_files": {"pytorch_model.bin", "tf_model.h5"},
+        "repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+        "dest_dir": "Qwen4-35B-A3B-FP8",
+        "skip_files": set(),
     },
 ]
 
@@ -269,18 +270,28 @@ class GHCRClient:
                     except Exception:
                         pass
 
-            # 3. Commit upload
+            # 3. Commit upload over clean http.client (prevents urllib from injecting default Content-Type)
             sep = "&" if "?" in loc else "?"
             put_url = f"{loc}{sep}digest={urllib.parse.quote(digest, safe=':')}"
-            put_req = urllib.request.Request(
-                put_url,
-                data=b"",
-                headers=self._headers({"Content-Length": "0"}),
-                method="PUT",
-            )
-            with urllib.request.urlopen(put_req, timeout=120) as resp:
-                if resp.status not in (200, 201, 202):
-                    raise RuntimeError(f"Unexpected PUT commit status {resp.status}")
+            parsed_put = urllib.parse.urlsplit(put_url)
+            put_path = parsed_put.path + (f"?{parsed_put.query}" if parsed_put.query else "")
+            put_conn = http.client.HTTPSConnection(parsed_put.netloc, timeout=120)
+            try:
+                put_conn.request(
+                    "PUT",
+                    put_path,
+                    body=b"",
+                    headers=self._headers({
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": "0",
+                    }),
+                )
+                put_resp = put_conn.getresponse()
+                put_body = put_resp.read().decode("utf-8", "replace")
+                if put_resp.status not in (200, 201, 202):
+                    raise RuntimeError(f"PUT commit HTTP {put_resp.status}: {put_body[:300]}")
+            finally:
+                put_conn.close()
 
         self._retry(_full_upload, f"UPLOAD blob {digest[:19]}", attempts=4)
         print(f"  [GHCR] Uploaded blob {digest[:19]} ({size/(1024**3):.2f} GiB)", flush=True)
