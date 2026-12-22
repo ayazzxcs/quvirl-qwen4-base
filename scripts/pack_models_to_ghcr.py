@@ -25,6 +25,7 @@ import copy
 import datetime
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -60,7 +61,7 @@ MODELS_SPEC = [
 ]
 
 MAX_LAYER_RAW_BYTES = int(3.0 * 1024 * 1024 * 1024)  # Flush layer at ~3.0 GB raw (always < 4 GiB compressed)
-UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024  # 64 MiB PATCH chunks
+UPLOAD_CHUNK_BYTES = 4000 * 1024  # Strictly under GHCR's 4.00 MiB PATCH body limit
 
 
 class GHCRClient:
@@ -200,33 +201,73 @@ class GHCRClient:
             with urllib.request.urlopen(init_req, timeout=60) as resp:
                 loc = self._abs_url(resp.headers["Location"])
 
-            # 2. Stream PATCH chunks
+            # 2. Stream PATCH chunks (<= 4.00 MiB each per GHCR limit) over persistent HTTP/1.1 keep-alive
             offset = 0
             t0 = time.time()
-            with open(path, "rb") as f:
-                while offset < size:
-                    chunk = f.read(UPLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    end_byte = offset + len(chunk) - 1
-                    patch_req = urllib.request.Request(
-                        loc,
-                        data=chunk,
-                        headers=self._headers({
-                            "Content-Type": "application/octet-stream",
-                            "Content-Length": str(len(chunk)),
-                            "Content-Range": f"{offset}-{end_byte}",
-                        }),
-                        method="PATCH",
-                    )
-                    with urllib.request.urlopen(patch_req, timeout=300) as resp:
-                        next_loc = resp.headers.get("Location")
-                        if next_loc:
-                            loc = self._abs_url(next_loc)
-                    offset += len(chunk)
-                    pct = (offset / max(1, size)) * 100.0
-                    mbps = (offset / (1024 * 1024)) / max(0.001, time.time() - t0)
-                    print(f"    -> uploaded {pct:5.1f}% ({offset/(1024**2):.0f}/{size/(1024**2):.0f} MiB, {mbps:.1f} MiB/s)", flush=True)
+            last_log_bytes = 0
+            conn = None
+            conn_host = None
+            try:
+                with open(path, "rb") as f:
+                    while offset < size:
+                        chunk = f.read(UPLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        end_byte = offset + len(chunk) - 1
+                        parsed = urllib.parse.urlsplit(loc)
+                        target_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+
+                        for c_try in range(1, 5):
+                            try:
+                                if conn is None or conn_host != parsed.netloc:
+                                    if conn is not None:
+                                        try:
+                                            conn.close()
+                                        except Exception:
+                                            pass
+                                    conn = http.client.HTTPSConnection(parsed.netloc, timeout=120)
+                                    conn_host = parsed.netloc
+                                headers = self._headers({
+                                    "Content-Type": "application/octet-stream",
+                                    "Content-Length": str(len(chunk)),
+                                    "Content-Range": f"{offset}-{end_byte}",
+                                    "Connection": "keep-alive",
+                                })
+                                conn.request("PATCH", target_path, body=chunk, headers=headers)
+                                resp = conn.getresponse()
+                                body = resp.read()
+                                if resp.status == 401 and c_try < 4:
+                                    self.token = self._fetch_token()
+                                    continue
+                                if resp.status not in (200, 202, 204):
+                                    raise RuntimeError(f"PATCH HTTP {resp.status} at {offset}-{end_byte}: {body.decode('utf-8','replace')[:300]}")
+                                next_loc = resp.getheader("Location")
+                                if next_loc:
+                                    loc = self._abs_url(next_loc)
+                                break
+                            except Exception as pe:
+                                try:
+                                    conn.close()
+                                except Exception:
+                                    pass
+                                conn = None
+                                if c_try == 4:
+                                    raise
+                                print(f"    -> chunk retry {c_try}/4 at {offset/(1024**2):.0f} MiB: {pe}", flush=True)
+                                time.sleep(2 * c_try)
+
+                        offset += len(chunk)
+                        if offset - last_log_bytes >= 128 * 1024 * 1024 or offset >= size:
+                            last_log_bytes = offset
+                            pct = (offset / max(1, size)) * 100.0
+                            mbps = (offset / (1024 * 1024)) / max(0.001, time.time() - t0)
+                            print(f"    -> uploaded {pct:5.1f}% ({offset/(1024**2):.0f}/{size/(1024**2):.0f} MiB, {mbps:.1f} MiB/s)", flush=True)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
             # 3. Commit upload
             sep = "&" if "?" in loc else "?"
